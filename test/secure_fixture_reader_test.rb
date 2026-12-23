@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative "test_helper"
+require_relative "support/method_stub"
 require_relative "support/in_process_app"
 
 # The baseline read of `snapshot --check` must not trust the path between the
@@ -10,6 +11,8 @@ require_relative "support/in_process_app"
 # before the reader's open). This suite is serial, so the temporary
 # singleton-method replacements here cannot leak into other tests.
 class SecureFixtureReaderTest < Minitest::Test
+  include JobPayloadTest::MethodStub
+
   Reader = JobPayload::SecureFixtureReader
 
   SENTINEL = "JOBPAYLOAD_SECRET_SENTINEL_NOT_FOR_OUTPUT"
@@ -281,6 +284,145 @@ class SecureFixtureReaderTest < Minitest::Test
           assert_equal JobPayload::Fixture.parse(file).to_a, JobPayload::Fixture.parse_content(file, bytes).to_a
           assert_match reason, JobPayload::Fixture.parse_content(file, bytes).reason
         end
+    end
+  end
+
+  def test_read_limit_is_16_mib
+    assert_equal 16_777_216, Reader::MAX_BYTES
+    assert_equal "file is larger than the 16777216-byte limit for snapshot fixtures", Reader::TOO_LARGE
+  end
+
+  def test_files_up_to_the_limit_are_read_and_larger_ones_are_refused
+    Dir.mktmpdir do |dir|
+      file = path(dir, "plot-v1")
+      File.binwrite(file, "")
+      { "limit - 1" => Reader::MAX_BYTES - 1, "limit" => Reader::MAX_BYTES }.each do |label, size|
+        File.truncate(file, size) # sparse: the bytes are never stored
+
+        content = Reader.read(file, File.lstat(file)).content
+
+        assert_equal [size, Encoding::BINARY], [content.bytesize, content.encoding], label
+      end
+
+      File.truncate(file, Reader::MAX_BYTES + 1)
+      before = File.lstat(file)
+      descriptors = open_descriptors
+
+      result = Reader.read(file, before)
+
+      assert_equal [nil, Reader::TOO_LARGE], [result.content, result.reason]
+      assert_equal [before.ino, before.size], [File.lstat(file).ino, File.lstat(file).size], "the oversized file is left alone"
+      assert_equal descriptors, open_descriptors, "its descriptor is closed"
+    end
+  end
+
+  def test_limit_counts_bytes_not_characters
+    Dir.mktmpdir do |dir|
+      file = path(dir, "plot-v1")
+      with_max_bytes(16) do
+        { "limit - 1" => "#{"é" * 7}x", "limit" => "é" * 8, "empty" => "" }.each do |label, bytes|
+          File.binwrite(file, bytes.b)
+
+          result = Reader.read(file, File.lstat(file))
+
+          assert_equal [bytes.b, nil], [result.content, result.reason], label
+        end
+
+        File.binwrite(file, "#{"é" * 8}x".b) # 9 characters, 17 bytes
+        result = Reader.read(file, File.lstat(file))
+        assert_equal [nil, Reader::TOO_LARGE], [result.content, result.reason], "limit + 1"
+      end
+    end
+  end
+
+  def test_short_reads_are_continued_until_end_of_file_or_the_limit
+    with_max_bytes(16) do
+      within = FakeIO.new(4, "ab", "cd")
+      assert_equal "abcd", Reader.read_verified(within)
+      assert_equal [17, 15, 13], within.requests, "each read asks for at most what is still allowed"
+
+      exact = FakeIO.new(16, "x" * 8, "x" * 8)
+      assert_equal "x" * 16, Reader.read_verified(exact)
+      assert_equal [16, [17, 9, 1]], [exact.given, exact.requests], "exactly the limit is read, with one byte to spare asked for"
+
+      beyond = FakeIO.new(4, "x" * 10, "x" * 10)
+      assert_nil Reader.read_verified(beyond)
+      assert_equal [17, 7], beyond.requests, "a short read does not restore the allowance"
+      assert_equal 17, beyond.given, "no more than limit + 1 bytes are read"
+    end
+  end
+
+  def test_growth_after_the_size_inspection_is_caught
+    with_max_bytes(16) do
+      grew = FakeIO.new(4, "x" * 17)
+      assert_nil Reader.read_verified(grew)
+      assert_equal [17, 17], [grew.requests.sum, grew.given], "one read of at most limit + 1 bytes, then stop"
+
+      oversized = FakeIO.new(17, "x")
+      assert_nil Reader.read_verified(oversized)
+      assert_empty oversized.requests, "an oversized file is refused by its size, without reading"
+    end
+  end
+
+  def test_read_errors_are_invalid_and_the_descriptor_is_closed
+    [Errno::EIO, IOError].each do |error|
+      Dir.mktmpdir do |dir|
+        snapshot(dir)
+        descriptors = open_descriptors
+        failing = lambda { |io, original, *args, &block|
+          raise error if io.is_a?(File)
+
+          original.bind_call(io, *args, &block)
+        }
+
+        entries = with_stubbed(IO, :read, failing) { check(dir) }
+
+        %w[plot-v1 stamped-v1].each { |name| assert_match(/\Acannot read file: /, entry(entries, name).reason, "#{error.name}: #{name}") }
+        assert_equal descriptors, open_descriptors, "#{error.name}: no descriptor is left open"
+        assert_equal 2, JobPayload::SnapshotChecker.exit_code(entries)
+      end
+    end
+  end
+
+  # A descriptor whose reported size and read results are under the test's
+  # control: +requests+ holds the length asked for by each read, +given+ the
+  # bytes returned so far.
+  class FakeIO
+    Stat = Struct.new(:size)
+
+    attr_reader :requests, :given
+
+    def initialize(size, *chunks)
+      @stat = Stat.new(size)
+      @chunks = chunks
+      @requests = []
+      @given = 0
+    end
+
+    def stat = @stat
+
+    # The next chunk, cut to +length+; nil once exhausted, like IO#read.
+    def read(length = nil)
+      @requests << length
+      chunk = @chunks.shift
+      return unless chunk
+
+      length ||= chunk.bytesize
+      @given += [length, chunk.bytesize].min
+      chunk.b.byteslice(0, length)
+    end
+  end
+
+  # Shrinks the limit, so the boundary cases need no big files.
+  def with_max_bytes(bytes)
+    original = Reader.const_get(:MAX_BYTES)
+    Reader.send(:remove_const, :MAX_BYTES)
+    Reader.const_set(:MAX_BYTES, bytes)
+    begin
+      yield
+    ensure
+      Reader.send(:remove_const, :MAX_BYTES)
+      Reader.const_set(:MAX_BYTES, original)
     end
   end
 end

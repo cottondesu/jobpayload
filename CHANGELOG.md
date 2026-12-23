@@ -2,6 +2,24 @@
 
 All notable changes to this project are documented in this file.
 
+## 0.2.1
+
+### Security
+
+- New snapshot fixtures use mode `0600`. For replacements, `snapshot --update`
+  preserves ordinary permission bits and requires the same owner and group.
+- Snapshot reads and writes enforce a 16 MiB limit per file. `snapshot --check`
+  reports oversized baselines as `invalid` before parsing and continues.
+- Both write modes verify existing files through nonblocking, no-follow
+  descriptors and reject symbolic links, special files and detected swaps.
+- Creating a fixture uses a hard link to prevent overwriting a concurrent
+  writer's file. The losing writer reports `identical` or `skipped`, even
+  with `--update`.
+
+The fixture and JSON schemas, finding codes, exit codes and `check` command
+are unchanged. See the [upgrade notes](docs/releases/v0.2.1.md) for sharing
+permissions and file system requirements.
+
 ## 0.2.0
 
 0.2.0 adds snapshot drift detection. Everything 0.1.0 does is unchanged:

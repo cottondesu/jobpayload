@@ -318,6 +318,17 @@ class SnapshotCheckerTest < Minitest::Test
     end
   end
 
+  def test_oversized_baseline_never_reaches_json_parsing
+    Dir.mktmpdir do |dir|
+      snapshot(dir)
+      File.truncate(path(dir, "plot-v1"), JobPayload::SecureFixtureReader::MAX_BYTES + 1)
+      entries = nil
+      parsed = parsed_paths { entries = check(dir) }
+      assert_equal({ "plot-v1" => :invalid, "stamped-v1" => :identical }, statuses(entries))
+      assert_equal [path(dir, "stamped-v1")], parsed
+    end
+  end
+
   def test_regular_files_are_still_compared
     Dir.mktmpdir do |dir|
       snapshot(dir)

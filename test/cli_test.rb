@@ -12,7 +12,7 @@ class CLITest < Minitest::Test
 
   def test_version
     out, err, code = run_cli("--version")
-    assert_equal ["jobpayload v0.2.0\n", "", 0], [out, err, code]
+    assert_equal ["jobpayload v0.2.1\n", "", 0], [out, err, code]
   end
 
   def test_help_goes_to_stdout
@@ -28,7 +28,7 @@ class CLITest < Minitest::Test
 
   def test_subcommand_version_and_abbreviations
     out, err, code = run_cli("check", "--version")
-    assert_equal ["jobpayload v0.2.0\n", "", 0], [out, err, code]
+    assert_equal ["jobpayload v0.2.1\n", "", 0], [out, err, code]
 
     out, err, code = run_cli("check", "--fail", "--fixtures", "/nonexistent")
     assert_equal ["", 2], [out, code]
@@ -396,6 +396,59 @@ class CLITest < Minitest::Test
         assert_equal({ "status" => "invalid", "reason" => reason },
           JSON.parse(json)["fixtures"].find { |f| f["name"] == "tenant-v1" }.slice("status", "reason"), mode)
         refute_includes json, SENTINEL, mode
+      end
+    end
+  end
+
+  def test_snapshot_writes_reject_entry_changes_after_lstat
+    %w[symlink fifo replace remove].product([[], ["--update"]]).each do |mode, options|
+      Dir.mktmpdir do |dir|
+        fixtures = copy_of_v1_fixtures(dir)
+        target = File.join(dir, "other")
+        File.write(target, SENTINEL)
+        env = { "JOBPAYLOAD_TEST_RACE_HOOK" => RACE_HOOK, "JOBPAYLOAD_TEST_RACE" => mode,
+                "JOBPAYLOAD_TEST_RACE_FIXTURE" => "tenant-v1.json", "JOBPAYLOAD_TEST_RACE_TARGET" => target }
+        out, err, code = run_cli_with_deadline("snapshot", *options, "--boot", v1_boot, "--cases", v1_cases,
+          "--output", fixtures, env: env)
+        assert_equal [2, ""], [code, out], [mode, options, err].inspect
+        assert_includes err, "tenant-v1.json"
+        refute_includes err, "internal error"
+        refute_includes err, SENTINEL
+        path = File.join(fixtures, "tenant-v1.json")
+        case mode
+        when "symlink" then assert_equal target, File.readlink(path)
+        when "fifo" then assert File.lstat(path).pipe?
+        when "remove" then assert_raises(Errno::ENOENT) { File.lstat(path) }
+        end
+        assert_equal SENTINEL, File.binread(mode == "replace" ? path : target)
+      end
+    end
+  end
+
+  def test_oversized_snapshot_is_invalid_and_cannot_be_overwritten
+    Dir.mktmpdir do |dir|
+      fixtures = copy_of_v1_fixtures(dir)
+      path = File.join(fixtures, "account-sync-v1.json")
+      File.write(path, SENTINEL)
+      File.truncate(path, 16 * 1024 * 1024 + 1)
+      state = -> { File.stat(path).then { |s| [s.ino, s.size, s.mtime] } }
+      before = state.call
+      out, err, code = snapshot_check(fixtures, "--format", "json")
+      assert_equal [2, ""], [code, err]
+      refute_includes out, SENTINEL
+      report = JSON.parse(out)
+      assert_equal "tool_error", report["status"]
+      assert_equal "invalid", report["fixtures"].first["status"]
+      assert_equal 29, report["summary"]["identical"]
+      assert_equal before, state.call
+
+      [[], ["--update"]].each do |options|
+        out, err, code = run_cli("snapshot", *options, "--boot", v1_boot, "--cases", v1_cases, "--output", fixtures)
+        assert_equal [2, ""], [code, out]
+        assert_includes err, "account-sync-v1.json"
+        refute_includes err, SENTINEL
+        refute_includes err, "internal error"
+        assert_equal before, state.call
       end
     end
   end

@@ -105,6 +105,25 @@ class SnapshotterTest < Minitest::Test
     end
   end
 
+  def test_oversized_generated_fixture_stops_the_batch_before_writing
+    cases = { "a-v1" => -> { InProcess::PlotJob.new(1) }, "stamped-v1" => -> { InProcess::StampedJob.new(2) } }
+    original = JobPayload::Canonical.method(:generate)
+    JobPayload::Canonical.define_singleton_method(:generate) do |document|
+      if document["name"] == "stamped-v1"
+        " " * (JobPayload::SecureFixtureReader::MAX_BYTES + 1)
+      else
+        original.call(document)
+      end
+    end
+    Dir.mktmpdir do |dir|
+      output = File.join(dir, "out")
+      assert_raises(JobPayload::ConfigurationError) { snapshot(output, cases) }
+      refute_path_exists output
+    end
+  ensure
+    JobPayload::Canonical.define_singleton_method(:generate, original)
+  end
+
   def test_a_failing_case_writes_nothing
     Dir.mktmpdir do |dir|
       cases = { "a-v1" => -> { InProcess::PlotJob.new(1) }, "b-v1" => -> { raise "boom" } }

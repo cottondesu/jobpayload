@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 module JobPayload
-  # Reads a baseline fixture for `snapshot --check` without trusting the path
+  # Reads an existing snapshot fixture without trusting the path
   # to still name the entry that was checked with lstat.
   #
   # The file is opened read-only with O_NOFOLLOW (a final-component symlink is
@@ -9,15 +9,22 @@ module JobPayload
   # writer). The open descriptor is then checked with fstat: it must be a
   # regular file with the device and inode lstat reported. Only then is
   # anything read, and only from that descriptor; the path is never reopened.
+  # One extra byte detects growth beyond MAX_BYTES before parsing.
   #
   # This defends against the fixture's directory entry being replaced between
   # lstat and open. It does not pin parent directories, and it cannot stop a
   # process from rewriting the verified file's contents while it is read.
   module SecureFixtureReader
-    # content is set on success, reason otherwise.
-    Result = Struct.new(:content, :reason)
+    # Largest fixture that is read or written. It bounds the bytes read for a
+    # fixture, not the memory a JSON parser then needs for them.
+    MAX_BYTES = 16 * 1024 * 1024 # 16 MiB
+
+    # content and stat (the verified descriptor's File::Stat) are set on
+    # success, reason otherwise.
+    Result = Struct.new(:content, :reason, :stat)
 
     UNSUPPORTED = "cannot open file safely: this platform lacks O_NOFOLLOW or O_NONBLOCK"
+    TOO_LARGE = "file is larger than the #{MAX_BYTES}-byte limit for snapshot fixtures"
 
     module_function
 
@@ -44,7 +51,8 @@ module JobPayload
           return Result.new(nil, "replaced by a different file after it was checked")
         end
 
-        Result.new(read_verified(io), nil)
+        content = read_verified(io)
+        content ? Result.new(content, nil, actual) : Result.new(nil, TOO_LARGE)
       rescue SystemCallError, IOError => e
         Result.new(nil, "cannot read file: #{e.message}")
       ensure
@@ -72,9 +80,23 @@ module JobPayload
       %i[ELOOP EMLINK EFTYPE].filter_map { |name| Errno.const_get(name) if Errno.const_defined?(name) }
     end
 
-    # Only ever called on a descriptor that passed the checks above.
+    # Only ever called on a descriptor that passed the checks above. Returns
+    # the file's bytes, or nil when they exceed MAX_BYTES. The descriptor's
+    # size is inspected first, so an oversized file is refused without being
+    # read; the read itself never asks for more than the remaining allowance,
+    # so growth after that inspection is caught as well. Short reads are
+    # continued until end of file or the allowance is used up.
     def read_verified(io)
-      io.read
+      return if io.stat.size > MAX_BYTES
+
+      data = String.new(encoding: Encoding::BINARY)
+      while data.bytesize <= MAX_BYTES
+        chunk = io.read([64 * 1024, MAX_BYTES + 1 - data.bytesize].min)
+        return data if chunk.nil? || chunk.empty?
+
+        data << chunk
+      end
+      nil
     end
   end
 end
