@@ -30,6 +30,7 @@ application can still be deserialized by the **new** version.
 - [Known limitations](#known-limitations)
 - [Security / safety notes](#security--safety-notes)
   - [Race-safe baseline reading (`snapshot --check`)](#race-safe-baseline-reading-snapshot---check)
+  - [Verified fixture writes (`snapshot`)](#verified-fixture-writes-snapshot)
 
 ## What jobpayload checks
 
@@ -167,6 +168,14 @@ Behaviour:
   Fixtures with no matching case are never deleted.
 - All cases are evaluated before anything is written; if any case raises or
   returns a non-job, nothing is written and the command exits 2.
+- If another process creates a missing fixture before publication,
+  jobpayload compares it once and reports `identical` or `skipped`, even
+  with `--update`.
+- A symbolic link or special file at a fixture's path, a fixture over 16 MiB
+  (16,777,216 bytes), or a fixture that cannot be verified or replaced safely
+  is an error (exit 2), never `skipped` or overwritten. Nothing is written
+  when a generated fixture is over the limit. See
+  [Verified fixture writes](#verified-fixture-writes-snapshot).
 - Statuses: `created`, `updated`, `identical`, `skipped`.
 
 ### Fixture files
@@ -199,7 +208,7 @@ One JSON file per fixture, schema v1:
   "name": "billing-money-v1",
   "source": {
     "active_job_version": "8.1.4",
-    "jobpayload_version": "0.2.0",
+    "jobpayload_version": "0.2.1",
     "rails_version": "8.1.4",
     "ruby_version": "3.4.8"
   }
@@ -217,7 +226,13 @@ One JSON file per fixture, schema v1:
   **every custom key added by a job's `serialize` override** are kept as-is.
 - Output is byte-for-byte deterministic: object keys sorted recursively, a fixed
   two-space layout (independent of the json gem version), UTF-8, LF line endings,
-  a final newline, written atomically (temp file + rename).
+  a final newline. A fixture appears under its name only once it is complete:
+  the content goes to a private temporary file in the same directory, which is
+  synced and verified first (see
+  [Verified fixture writes](#verified-fixture-writes-snapshot)).
+- New fixture files are `0600` (owner read and write), whatever the umask.
+  If others need to read them, grant access to the files explicitly.
+- A fixture file may be at most 16 MiB (16,777,216 bytes).
 
 ### Detecting snapshot drift (`snapshot --check`)
 
@@ -248,7 +263,7 @@ payloads.
 | `identical` | The stored `job` matches what the current code serializes | 0 |
 | `different` | The payload the current code writes differs from the stored `job` | 1 |
 | `missing` | No fixture file for the case | 1 |
-| `invalid` | The fixture cannot be used: invalid JSON or UTF-8, wrong schema, name mismatch, a symbolic link (never followed, even when it points to a valid fixture), not a regular file (such as a directory or FIFO), replaced or removed while it is being checked, unreadable or inaccessible (for example an unsearchable directory), or a `job` that `snapshot` could never have written (a non-finite number such as `1e400`, or nesting deeper than `snapshot`'s limit of 100) | 2 |
+| `invalid` | The fixture cannot be used: invalid JSON or UTF-8, wrong schema, name mismatch, a symbolic link (never followed, even when it points to a valid fixture), not a regular file (such as a directory or FIFO), replaced or removed while it is being checked, unreadable or inaccessible (for example an unsearchable directory), larger than 16 MiB (16,777,216 bytes), or a `job` that `snapshot` could never have written (a non-finite number such as `1e400`, or nesting deeper than `snapshot`'s limit of 100) | 2 |
 
 The exit status is the highest that applies (`2` > `1` > `0`). Case errors,
 boot errors and usage errors exit 2 as for `snapshot`. Fixtures with no
@@ -276,7 +291,7 @@ With `--format json` the document (schema v1) is:
 ```json
 {
   "schema_version": 1,
-  "tool_version": "0.2.0",
+  "tool_version": "0.2.1",
   "mode": "check",
   "status": "fail",
   "summary": {
@@ -403,7 +418,7 @@ database (seeds, fixtures, or a boot file) to get a conclusive answer.
 
 ## Finding codes
 
-Finding codes are a stable API: 0.2.0 keeps every 0.1.0 code and its meaning
+Finding codes are a stable API: 0.2.1 keeps every 0.1.0 code and its meaning
 unchanged.
 
 | Code | Name | Kind | Meaning |
@@ -509,7 +524,7 @@ bundle exec jobpayload check --format json
 ```json
 {
   "schema_version": 1,
-  "tool_version": "0.2.0",
+  "tool_version": "0.2.1",
   "status": "fail",
   "summary": {
     "fixtures": 3,
@@ -568,7 +583,7 @@ bundle exec jobpayload check --format json
 
 | Field | Meaning |
 | --- | --- |
-| `schema_version` | JSON output schema version. Always `1` in 0.1.x and 0.2.0. |
+| `schema_version` | JSON output schema version. Always `1` in 0.1.x and 0.2.x. |
 | `tool_version` | jobpayload version. |
 | `status` | `"pass"` (exit 0), `"fail"` (exit 1) or `"tool_error"` (exit 2). With `--fail-on-inconclusive`, inconclusive fixtures make it `"fail"`. |
 | `summary.fixtures` | Number of fixture files checked. |
@@ -588,7 +603,7 @@ Backtraces are never included in JSON output. The same input always produces
 byte-identical JSON. Exception messages, fixture file names and paths are
 emitted as valid UTF-8 (invalid bytes become U+FFFD).
 
-**Stability policy.** Within `schema_version: 1` (0.1.x and 0.2.0),
+**Stability policy.** Within `schema_version: 1` (0.1.x and 0.2.x),
 existing fields are never removed or renamed, and the meaning and allowed
 values of existing fields do not change. New fields may be added, so consumers
 should ignore fields they do not know. Any incompatible change bumps
@@ -730,7 +745,10 @@ cannot be swapped between the type check and the read:
    and inode numbers `lstat` reported, so a different file renamed into place
    is detected. Only then is anything read.
 4. Read the bytes from that same descriptor (the path is never opened again)
-   and parse them.
+   and parse them. A file larger than 16 MiB (16,777,216 bytes) is `invalid`
+   without being parsed: its size is checked on the descriptor, and the read
+   never takes more than one byte past the limit, so growth past the limit during
+   the read is detected too.
 
 An entry that is replaced, turned into a symlink, FIFO or directory, or removed
 between steps 1 and 2 is reported as `invalid` (exit 2), with a reason such as
@@ -758,12 +776,45 @@ What this does **not** guarantee:
 `jobpayload check` is unchanged: it still reads its fixtures by path and
 follows symbolic links, as in 0.1.0.
 
+### Verified fixture writes (`snapshot`)
+
+Both write modes use the [baseline reader](#race-safe-baseline-reading-snapshot---check)
+to compare existing regular files. They reject symbolic links, special files,
+oversized fixtures and failed verification with exit 2. Identical files stay
+untouched. The 16 MiB limit applies to each snapshot file. JSON parsing and
+generating all cases in memory can require more space.
+
+Each changed fixture is written to an exclusive temporary file in the same
+directory, flushed, synced and verified before publication.
+
+- **Creation** uses a hard link to publish the complete file with mode
+  `0600`. If the name appears first, jobpayload compares the winner once and
+  reports `identical` or `skipped`, even with `--update`. An unsafe winner
+  or a file system without hard links causes an error. There is no fallback
+  to rename.
+- **Replacement** requires `--update`. The replacement must have the same
+  owner, group and ordinary permission bits (`0777` mask, including modes
+  such as `0400`). Setuid, setgid and sticky bits are dropped. Before
+  renaming, jobpayload rechecks device, inode, owner, group, mode, size,
+  mtime and ctime. A detected change stops the update.
+
+Use a stable, trusted output directory and trusted parents. The last check
+and rename are separate operations. A late change to the destination or a
+concurrent in-place write can go undetected. Serialize updates when other
+writers may modify the same fixture. Replacement leaves hard-link aliases
+pointing to the old file. It does not copy ACLs or extended attributes.
+Check inherited ACLs separately if your directory uses them.
+
+Publication is atomic per file. Earlier files remain if a later write fails.
+A cleanup error after publication leaves the published fixture in place and
+reports an error.
+
 ## Development
 
 ```sh
 bundle install
 bundle exec rake test     # Minitest; randomized order
-bundle exec rake build    # pkg/jobpayload-0.2.0.gem
+bundle exec rake build    # pkg/jobpayload-0.2.1.gem
 
 # Another Active Job version:
 BUNDLE_GEMFILE=gemfiles/activejob_7.2.gemfile bundle install
