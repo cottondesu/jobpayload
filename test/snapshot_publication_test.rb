@@ -73,7 +73,8 @@ class SnapshotPublicationTest < Minitest::Test
             temps = [receive(a), receive(b)]
             refute_path_exists dest
             bytes = temps.map { |temp| File.binread(temp) }
-            assert_equal ["✓", second], bytes.map { |s| JSON.parse(s).dig("job", "arguments", 0) }
+            # json 2.7 can change the input encoding. Keep the original bytes for the winner comparison.
+            assert_equal ["✓", second], bytes.map { |s| JSON.parse(s.dup).dig("job", "arguments", 0) }
             a.puts("go")
             b.puts("go")
             results = [receive(a), receive(b)]
